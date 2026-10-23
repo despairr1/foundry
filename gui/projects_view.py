@@ -245,15 +245,20 @@ class ProjectsView(EngineRunView):
         self.folder_button = self._flat_button(self.under, "", self._folder_menu)
         self.folder_button.grid(row=0, column=2, sticky="w", padx=(4, 0))
         self.folder_tip = Tooltip(self.folder_button, "")
-        self.usage_label = ctk.CTkLabel(self.under, text="", font=ctk.CTkFont(size=12), text_color=theme.TEXT_FAINT, height=24)
+        self._usage_font = ctk.CTkFont(size=12)
+        self.usage_label = ctk.CTkLabel(self.under, text="", font=self._usage_font, text_color=theme.TEXT_FAINT, height=24)
         self.usage_label.grid(row=0, column=3, sticky="e", padx=(8, 8))
+        self.under.bind("<Configure>", lambda e: self._schedule_usage_fit(), add="+")
         self.usage_tip = Tooltip(self.usage_label, "")
         self.limit_button = self._flat_button(self.under, "", self._limit_menu)
         self.limit_button.grid(row=0, column=4, sticky="e")
         Tooltip(self.limit_button, "Build spending limit: Foundry stops before it spends more than this")
         self.limit_var.trace_add("write", lambda *_: self._show_choices())
         self._show_choices()
-        self._parent_canvas.bind("<Configure>", lambda e: self._center(), add="+")
+        self._at_end = True        # the view is at the end of the conversation (a resize keeps it there)
+        self._sticking = False     # a resize is re-pinning the view to the end right now
+        self._parent_canvas.configure(yscrollcommand=self._on_yscroll)
+        self._parent_canvas.bind("<Configure>", self._on_canvas_resize, add="+")
 
     @staticmethod
     def _flat_button(master, text, command):
@@ -273,6 +278,58 @@ class ProjectsView(EngineRunView):
         self.body.grid(padx=side)
         self.composer.grid(padx=(side, side + scrollbar))
         self.under.grid(padx=(side + 4, side + scrollbar + 4))
+
+    def _on_yscroll(self, first, last):
+        """Feeds the scrollbar, and notes whether the view is at the end of the conversation."""
+        self._scrollbar.set(first, last)
+        if not self._sticking:
+            self._at_end = float(last) >= 0.97
+
+    def _on_canvas_resize(self, _event=None):
+        """A resize (maximize, restore, a pane opening) re-wraps every message and would leave the view somewhere in the
+        middle of the conversation; when it was at the end, it stays at the end, as on Claude's message page."""
+        stick = self._at_end
+        self._center()
+        if not stick:
+            return
+        self._sticking = True
+
+        def settle(last=False):
+            if self.winfo_exists():
+                self._parent_canvas.yview_moveto(1.0)
+            if last:
+                self._sticking = False
+        self.after(60, settle)
+        self.after(320, lambda: settle(True))
+
+    def _usage_space(self):
+        """Pixels the counter may use between the folder chip and the Build limit; None before the row has a size."""
+        width = self.under.winfo_width()
+        if width <= 1:
+            return None
+        used = sum(w.winfo_reqwidth() for w in (self.agent_button, self.thinking_button, self.folder_button, self.limit_button)
+                   if w.winfo_manager())
+        return width - used - 40
+
+    def _fit_text(self, candidates):
+        """The first candidate (longest first) that fits the counter's space, else the last one."""
+        space = self._usage_space()
+        for text in candidates:
+            if space is None or not text or self._usage_font.measure(text) <= space:
+                return text
+        return candidates[-1]
+
+    def _schedule_usage_fit(self):
+        """Re-fits the counter once per resize, after the row has its new width."""
+        if getattr(self, "_usage_fit_pending", False):
+            return
+        self._usage_fit_pending = True
+
+        def run():
+            self._usage_fit_pending = False
+            if self.winfo_exists():
+                self.refresh_usage()
+        self.after_idle(run)
 
     def _show_choices(self):
         label = next((text for name, text in AGENTS if name == self.agent), AGENTS[0][1])
@@ -600,13 +657,31 @@ class ProjectsView(EngineRunView):
             cost += live["usd"]
             if live["stream_chars"]:
                 writing = f"  ·  writing ~{self._fmt_tokens(live['stream_chars'] // 4)}"
-        cached = f" (⟲{self._fmt_tokens(tok_cached)} cached)" if tok_cached else ""
-        parts = [f"↑{self._fmt_tokens(tok_in)}{cached} ↓{self._fmt_tokens(tok_out)} tokens · ${cost:.3f}{writing}"] if (tok_in or tok_out or writing) else []
+        fmt = self._fmt_tokens
+        # Longest first; the row under the box is narrow in a small window, so the counter shortens itself to fit
+        # instead of running under the chips next to it.
+        chat_variants = []
+        if tok_in or tok_out or writing:
+            cached = f" (⟲{fmt(tok_cached)} cached)" if tok_cached else ""
+            chat_variants = [f"↑{fmt(tok_in)}{cached} ↓{fmt(tok_out)} tokens · ${cost:.3f}{writing}",
+                             f"↑{fmt(tok_in)}{' ⟲' + fmt(tok_cached) if tok_cached else ''} ↓{fmt(tok_out)} · ${cost:.2f}{writing}",
+                             f"↑{fmt(tok_in)} ↓{fmt(tok_out)} · ${cost:.2f}",
+                             f"${cost:.2f}"]
+        build_variants = []
         if self.running and self.run_state.get("tokens"):
             b_in, b_out, b_cached = (tuple(self.run_state["tokens"]) + (0,))[:3]
-            b_text = f" (⟲{self._fmt_tokens(b_cached)} cached)" if b_cached else ""
-            parts.append(f"Build ↑{self._fmt_tokens(b_in)}{b_text} ↓{self._fmt_tokens(b_out)} · ${self.run_state.get('spent', 0.0):.2f}")
-        self.usage_label.configure(text="   ".join(parts), text_color=theme.ACCENT if (self.chat is not None or self.running) else theme.TEXT_FAINT)
+            spent = self.run_state.get("spent", 0.0)
+            b_text = f" (⟲{fmt(b_cached)} cached)" if b_cached else ""
+            build_variants = [f"Build ↑{fmt(b_in)}{b_text} ↓{fmt(b_out)} · ${spent:.2f}",
+                              f"Build ↑{fmt(b_in)} ↓{fmt(b_out)} · ${spent:.2f}",
+                              f"Build ${spent:.2f}"]
+        if chat_variants and build_variants:
+            # Both parts share the row: the longest combination that fits wins, so neither crowds the other out.
+            candidates = sorted((f"{c}   {b}" for c in chat_variants for b in build_variants), key=self._usage_font.measure, reverse=True)
+        else:
+            candidates = chat_variants or build_variants
+        self.usage_label.configure(text=self._fit_text(candidates) if candidates else "",
+                                   text_color=theme.ACCENT if (self.chat is not None or self.running) else theme.TEXT_FAINT)
         self.usage_tip.text = ("Tokens sent (↑, the conversation and instructions) and received (↓, including thinking) by the "
                                "models in this chat, and what they cost. ⟲ is the part of the sent tokens the provider served from its "
                                "prompt cache, at a fraction of the price. Counts up live while a reply is written or a Build runs.")
